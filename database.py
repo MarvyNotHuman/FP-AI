@@ -75,7 +75,7 @@ def init_db():
 def simpan_resep(bahan_input: str, resep: dict, referensi_dataset: str = "") -> int:
     """
     Simpan satu hasil racikan AI ke database.
-    `resep` adalah dict hasil parsing JSON dari Gemini, contoh:
+    `resep` adalah dict hasil racikan AI Barista lokal, contoh:
     {
         "nama_menu": "Kos Mocha Roast",
         "deskripsi": "...",
