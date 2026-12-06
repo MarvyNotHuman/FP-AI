@@ -17,8 +17,16 @@ import json
 import os
 import numpy as np
 import pandas as pd
-from sklearn.model_selection import train_test_split
+from sklearn.model_selection import (
+    train_test_split,
+    StratifiedKFold,
+    cross_val_score,
+)
 from sklearn.preprocessing import LabelEncoder, StandardScaler
+from sklearn.metrics import classification_report, confusion_matrix
+from sklearn.pipeline import make_pipeline
+from sklearn.neural_network import MLPClassifier
+from tensorflow.keras.callbacks import EarlyStopping
 from tensorflow.keras.layers import Dense, Dropout, Input
 from tensorflow.keras.models import Sequential, load_model
 
@@ -96,10 +104,19 @@ X_df["whipped cream"] = (
     .map({"small dome": 1.0, "large dome": 2.0})
     .fillna(0.0)
 )
-X_df["coffee (in grams)"] = pd.to_numeric(
-    X_df["coffee (in grams)"].astype(str).str.replace(".", "", regex=False),
-    errors="coerce",
-).fillna(0.0)
+def parse_numeric_feature(value):
+    if pd.isna(value):
+        return 0.0
+    text = str(value).strip().replace(",", ".")
+    if text.count(".") >= 2:
+        digits = text.replace(".", "")
+        if digits.isdigit():
+            normalized = digits[0] + "." + digits[1:]
+            return float(normalized)
+    return float(text.replace(".", "")) if text.replace(".", "").isdigit() else 0.0
+
+
+X_df["coffee (in grams)"] = X_df["coffee (in grams)"].map(parse_numeric_feature)
 X_df = X_df.fillna(0.0)
 
 X = X_df.values.astype("float32")
@@ -108,18 +125,25 @@ le = LabelEncoder()
 y = le.fit_transform(df["kategori"])
 class_names = list(le.classes_)
 
-# Standarisasi fitur
-scaler = StandardScaler()
-X_scaled = scaler.fit_transform(X)
-
 # ==========================================
-# 2. SPLIT DATA (Train & Test)
+# 2. SPLIT DATA (Train, Validation, Test)
 # ==========================================
-print("\n[2/7] Membagi data train & test (80:20 stratified)...")
-X_train, X_test, y_train, y_test = train_test_split(
-    X_scaled, y, test_size=0.2, random_state=42, stratify=y
+print("\n[2/7] Membagi data train, validation, dan test secara stratified...")
+X_train_val, X_test, y_train_val, y_test = train_test_split(
+    X, y, test_size=0.20, random_state=42, stratify=y
 )
-print(f"Jumlah data training: {X_train.shape[0]}, data testing: {X_test.shape[0]}")
+X_train, X_val, y_train, y_val = train_test_split(
+    X_train_val, y_train_val, test_size=0.25, random_state=42, stratify=y_train_val
+)
+
+scaler = StandardScaler()
+X_train = scaler.fit_transform(X_train).astype("float32")
+X_val = scaler.transform(X_val).astype("float32")
+X_test = scaler.transform(X_test).astype("float32")
+print(
+    f"Jumlah data training: {X_train.shape[0]}, "
+    f"validation: {X_val.shape[0]}, testing: {X_test.shape[0]}"
+)
 
 # ==========================================
 # 3. DEFINE MODEL ARCHITECTURE (ANN)
@@ -153,9 +177,14 @@ print("\n[5/7] Melatih model ANN selama 60 epochs...")
 history = model.fit(
     X_train,
     y_train,
-    validation_data=(X_test, y_test),
+    validation_data=(X_val, y_val),
     epochs=60,
     batch_size=8,
+    callbacks=[
+        EarlyStopping(
+            monitor="val_loss", patience=10, restore_best_weights=True
+        )
+    ],
     verbose=1,
 )
 
@@ -167,6 +196,39 @@ train_loss, train_acc = model.evaluate(X_train, y_train, verbose=0)
 test_loss, test_acc = model.evaluate(X_test, y_test, verbose=0)
 print(f"Akurasi Training : {train_acc * 100:.2f}% | Loss: {train_loss:.4f}")
 print(f"Akurasi Testing  : {test_acc * 100:.2f}% | Loss: {test_loss:.4f}")
+test_pred = np.argmax(model.predict(X_test, verbose=0), axis=1)
+print("\nConfusion Matrix (Test):")
+print(confusion_matrix(y_test, test_pred))
+print("\nClassification Report (Test):")
+print(classification_report(y_test, test_pred, target_names=class_names, zero_division=0))
+test_matrix = confusion_matrix(y_test, test_pred)
+test_report = classification_report(
+    y_test,
+    test_pred,
+    target_names=class_names,
+    zero_division=0,
+    output_dict=True,
+)
+
+crossval_model = make_pipeline(
+    StandardScaler(),
+    MLPClassifier(
+        hidden_layer_sizes=(32, 16),
+        max_iter=500,
+        random_state=42,
+    ),
+)
+crossval_scores = cross_val_score(
+    crossval_model,
+    X,
+    y,
+    cv=StratifiedKFold(n_splits=5, shuffle=True, random_state=42),
+)
+print(
+    "\nStratified 5-Fold Cross-Validation Accuracy: "
+    f"{crossval_scores.mean() * 100:.2f}% "
+    f"(±{crossval_scores.std() * 100:.2f}%)"
+)
 
 # ==========================================
 # 7. SAVE MODEL & METADATA
@@ -181,6 +243,14 @@ metadata = {
     "scaler_scale": scaler.scale_.tolist(),
     "train_accuracy": float(train_acc),
     "test_accuracy": float(test_acc),
+    "validation_accuracy": float(history.history["val_accuracy"][-1]),
+    "train_samples": int(X_train.shape[0]),
+    "validation_samples": int(X_val.shape[0]),
+    "test_samples": int(X_test.shape[0]),
+    "confusion_matrix": test_matrix.tolist(),
+    "classification_report": test_report,
+    "cross_validation_mean_accuracy": float(crossval_scores.mean()),
+    "cross_validation_std_accuracy": float(crossval_scores.std()),
 }
 
 with open(METADATA_PATH, "w", encoding="utf-8") as f:

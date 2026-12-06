@@ -8,6 +8,8 @@ const pesanError = el("pesan-error");
 const hasilResep = el("hasil-resep");
 const riwayatList = el("riwayat-list");
 const btnRefresh = el("btn-refresh");
+const porsiInput = el("porsi-input");
+let resepAktif = null;
 
 function tampilkanError(pesan) {
   pesanError.textContent = pesan;
@@ -32,6 +34,7 @@ function formatWaktu(iso) {
 }
 
 function renderResep(resep) {
+  resepAktif = resep;
   // Sembunyikan pesan pembuka jika ada
   const welcomeState = el("welcome-state");
   if (welcomeState) welcomeState.hidden = true;
@@ -44,6 +47,20 @@ function renderResep(resep) {
   if (elKategori && resep.kategori_ann) {
     elKategori.textContent = resep.kategori_ann;
   }
+  el("hasil-confidence").textContent =
+    resep.confidence_ann !== undefined
+      ? `Keyakinan ANN: ${resep.confidence_ann.toFixed(1)}%`
+      : "";
+  el("hasil-skor-rekomendasi").textContent =
+    resep.skor_kemiripan_resep !== undefined
+      ? `Kemiripan resep: ${resep.skor_kemiripan_resep.toFixed(1)}%`
+      : "";
+  el("hasil-biaya").textContent =
+    resep.estimasi_biaya ? `Estimasi biaya: Rp${Number(resep.estimasi_biaya).toLocaleString("id-ID")}` : "";
+  const nutrisi = resep.estimasi_nutrisi;
+  el("hasil-nutrisi").textContent = nutrisi
+    ? `Perkiraan ${nutrisi.kalori_kcal} kkal · gula ${nutrisi.gula_perkiraan_g} g`
+    : "";
 
   const ulBahan = el("hasil-bahan");
   ulBahan.innerHTML = "";
@@ -83,24 +100,61 @@ function renderResep(resep) {
 }
 
 function renderRiwayat(daftar) {
-  riwayatList.innerHTML = "";
+  riwayatList.replaceChildren();
 
   if (!daftar || daftar.length === 0) {
-    riwayatList.innerHTML = `<p class="riwayat-kosong">belum ada eksperimen. racik menu pertamamu di atas!</p>`;
+    const kosong = document.createElement("p");
+    kosong.className = "riwayat-kosong";
+    kosong.textContent = "belum ada eksperimen. racik menu pertamamu di atas!";
+    riwayatList.appendChild(kosong);
     return;
   }
 
   daftar.forEach((r) => {
     const item = document.createElement("div");
     item.className = "riwayat-item";
-    item.innerHTML = `
-      <p class="riwayat-nama">${r.nama_menu}</p>
-      <p class="riwayat-meta">dari: ${r.bahan_input}</p>
-      <p class="riwayat-meta">${formatWaktu(r.created_at)}</p>
-    `;
+    const nama = document.createElement("p");
+    nama.className = "riwayat-nama";
+    nama.textContent = r.nama_menu;
+    const dari = document.createElement("p");
+    dari.className = "riwayat-meta";
+    dari.textContent = `dari: ${r.bahan_input}`;
+    const waktu = document.createElement("p");
+    waktu.className = "riwayat-meta";
+    waktu.textContent = formatWaktu(r.created_at);
+    const favorit = document.createElement("button");
+    favorit.type = "button";
+    favorit.textContent = r.favorit ? "Favorit" : "Simpan favorit";
+    favorit.addEventListener("click", async (event) => {
+      event.stopPropagation();
+      await ubahFavorit(r.id, !r.favorit);
+    });
+    const hapus = document.createElement("button");
+    hapus.type = "button";
+    hapus.textContent = "Hapus";
+    hapus.addEventListener("click", async (event) => {
+      event.stopPropagation();
+      await hapusRiwayat(r.id);
+    });
+    item.append(nama, dari, waktu, favorit, hapus);
     item.addEventListener("click", () => renderResep(r));
     riwayatList.appendChild(item);
   });
+}
+
+async function hapusRiwayat(id) {
+  if (!window.confirm("Hapus resep dari riwayat?")) return;
+  const res = await fetch(`/api/riwayat/${id}`, { method: "DELETE" });
+  if (res.ok) muatRiwayat();
+}
+
+async function ubahFavorit(id, favorit) {
+  const res = await fetch(`/api/riwayat/${id}/favorit`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ favorit }),
+  });
+  if (res.ok) muatRiwayat();
 }
 
 async function muatRiwayat() {
@@ -110,7 +164,11 @@ async function muatRiwayat() {
     const data = await res.json();
     renderRiwayat(data);
   } catch (e) {
-    riwayatList.innerHTML = `<p class="riwayat-kosong">gagal memuat riwayat. cek koneksi ke server.</p>`;
+    riwayatList.replaceChildren();
+    const gagal = document.createElement("p");
+    gagal.className = "riwayat-kosong";
+    gagal.textContent = "gagal memuat riwayat. cek koneksi ke server.";
+    riwayatList.appendChild(gagal);
   }
 }
 
@@ -118,6 +176,7 @@ async function racikMenu() {
   const bahan = bahanInput.value.trim();
   // Ambil nilai dari kolom preferensi
   const preferensi = preferensiInput ? preferensiInput.value.trim() : ""; 
+  const porsi = porsiInput ? Number(porsiInput.value) : 1;
 
   sembunyikanError();
 
@@ -134,7 +193,7 @@ async function racikMenu() {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       // Masukkan preferensi ke dalam data JSON yang dikirim
-      body: JSON.stringify({ bahan: bahan, preferensi: preferensi }),
+      body: JSON.stringify({ bahan: bahan, preferensi: preferensi, porsi: porsi }),
     });
 
     const data = await res.json();
@@ -155,6 +214,14 @@ async function racikMenu() {
 
 btnRacik.addEventListener("click", racikMenu);
 btnRefresh.addEventListener("click", muatRiwayat);
+el("btn-cetak").addEventListener("click", () => window.print());
+el("btn-favorit").addEventListener("click", async () => {
+  if (!resepAktif || !resepAktif.id) {
+    tampilkanError("Racikan belum tersimpan sebagai riwayat.");
+    return;
+  }
+  await ubahFavorit(resepAktif.id, true);
+});
 
 bahanInput.addEventListener("keydown", (e) => {
   if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) racikMenu();

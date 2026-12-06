@@ -36,6 +36,9 @@ Alih-alih menggunakan resep generik, sistem memanfaatkan dataset resep minuman p
 | 🥤 Anak Kos Adaptation | Mengubah takaran profesional menjadi satuan praktis dan ekonomis. |
 | 🛡️ Food Safety Filter | Menolak bahan berbahaya atau bahan non-konsumsi. |
 | 📚 Recipe History | Menyimpan dan melihat riwayat racikan sebelumnya. |
+| ⭐ Favorit & Hapus Riwayat | Menandai resep favorit dan menghapus riwayat. |
+| 🥛 Pilihan Porsi | Menyesuaikan 1, 2, atau 3 gelas. |
+| 🖨️ Cetak / PDF | Menyimpan resep menggunakan dialog cetak browser. |
 | 💾 Local Database | Menggunakan SQLite untuk penyimpanan data secara lokal. |
 | 🌐 Web Interface | Antarmuka web untuk berinteraksi dengan sistem AI Barista. |
 
@@ -105,12 +108,15 @@ Model mengklasifikasikan minuman ke dalam lima kategori:
 
 | Metric | Result |
 |---|---|
-| Testing Accuracy | **88.89%** |
+| Training Accuracy | **98.04%** |
+| Validation Accuracy | Terlapor melalui proses Early Stopping |
+| Testing Accuracy | **77.78%** |
+| Stratified 5-Fold CV Accuracy | **94.25% ± 5.12%** |
 | Training Framework | TensorFlow / Keras |
-| Training Epochs | 60 |
+| Training Epochs | Maksimal 60 dengan Early Stopping |
 | Output Activation | Softmax |
 
-> Accuracy merupakan hasil evaluasi pada data testing berdasarkan konfigurasi training yang digunakan.
+> Angka testing dan cross-validation dapat berubah saat training dijalankan ulang karena kondisi data dan inisialisasi acak. Gunakan nilai terbaru pada `model_metadata.json` sebagai catatan hasil evaluasi.
 
 ---
 
@@ -118,7 +124,7 @@ Model mengklasifikasikan minuman ke dalam lima kategori:
 
 Sistem menggunakan pendekatan **Case-Based Reasoning** untuk mencari resep minuman profesional yang memiliki komposisi bahan paling mirip dengan input pengguna.
 
-Proses pencarian menggunakan **Cosine Similarity** untuk membandingkan vektor bahan pengguna dengan vektor komposisi resep pada dataset Kaggle.
+Proses pencarian menggunakan **Cosine Similarity** untuk membandingkan vektor bahan pengguna dengan vektor komposisi resep pada dataset Kaggle. Skor akhir juga memperhitungkan preferensi rasa secara numerik dengan bobot 75% kemiripan bahan dan 25% kecocokan preferensi.
 
 Resep dengan nilai similarity tertinggi digunakan sebagai referensi komposisi dalam proses adaptasi resep.
 
@@ -129,7 +135,8 @@ Resep dengan nilai similarity tertinggi digunakan sebagai referensi komposisi da
 3. Sistem membandingkan vektor input dengan resep pada dataset.
 4. Cosine Similarity digunakan untuk menghitung tingkat kemiripan.
 5. Resep referensi terdekat dipilih sebagai acuan.
-6. Sistem mengadaptasi komposisi menjadi resep versi anak kos.
+6. Komposisi referensi digunakan untuk menurunkan takaran susu, kopi, cokelat, dan teh.
+7. Sistem mengadaptasi komposisi menjadi resep versi anak kos.
 
 ---
 
@@ -198,6 +205,7 @@ Aplikasi menggunakan **SQLite** sebagai database lokal yang disimpan dalam file 
 | `langkah_json` | TEXT (JSON) | Array langkah pembuatan minuman. |
 | `tips` | TEXT | Tips penyajian atau racikan. |
 | `referensi_dataset` | TEXT | Resep referensi Kaggle dan benchmark harga. |
+| `favorit` | INTEGER | Status resep favorit (`0` atau `1`). |
 | `created_at` | TIMESTAMP | Waktu pembuatan resep. |
 
 ---
@@ -210,8 +218,10 @@ Backend menggunakan Flask untuk menyediakan endpoint yang menghubungkan frontend
 |---|---|---|
 | `GET` | `/` | Menampilkan halaman utama aplikasi. |
 | `POST` | `/api/racik` | Menghasilkan resep berdasarkan bahan dan preferensi pengguna. |
-| `GET` | `/api/riwayat` | Mengambil daftar 50 riwayat resep terbaru. |
+| `GET` | `/api/riwayat?limit=...` | Mengambil riwayat resep terbaru (dibatasi 1–100). |
 | `GET` | `/api/riwayat/<id>` | Mengambil detail resep berdasarkan ID. |
+| `DELETE` | `/api/riwayat/<id>` | Menghapus resep dari riwayat. |
+| `PATCH` | `/api/riwayat/<id>/favorit` | Mengubah status favorit. |
 
 ---
 
@@ -249,6 +259,9 @@ ai-barista-anak-kos/
 │   ├── style.css
 │   ├── script.js
 │   └── logo.png
+│
+├── tests/
+│   └── test_regression.py
 │
 ├── app.py
 ├── ai_barista_engine.py
@@ -336,6 +349,16 @@ Buka browser dan akses:
 http://127.0.0.1:5000
 ```
 
+Untuk deployment lokal atau pengujian, pengaturan server dapat diatur melalui environment variable:
+
+```bash
+set FLASK_DEBUG=0
+set FLASK_HOST=127.0.0.1
+set FLASK_PORT=5000
+set BARISTA_DB_PATH=C:\data\barista.db
+python app.py
+```
+
 ---
 
 ## 🧪 Model Training
@@ -351,11 +374,24 @@ python train_ann.py
 Proses training meliputi:
 
 1. Membaca dataset resep dari `dataset/recipes.csv`.
-2. Melakukan preprocessing data.
+2. Memperbaiki parsing nilai numerik, termasuk nilai desimal pada `coffee (in grams)`.
 3. Mempersiapkan 21 fitur input.
-4. Melatih model Artificial Neural Network.
-5. Mengevaluasi performa model.
-6. Menyimpan model terbaru dan metadata.
+4. Membagi data secara stratified menjadi training, validation, dan testing.
+5. Fit `StandardScaler` hanya pada data training.
+6. Melatih model Artificial Neural Network dengan Early Stopping.
+7. Mengevaluasi performa menggunakan loss, accuracy, confusion matrix, precision, recall, dan F1-score.
+8. Menjalankan stratified 5-fold cross-validation.
+9. Menyimpan model terbaru dan metadata.
+
+## 🧪 Automated Tests
+
+Regression test dapat dijalankan dengan:
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+Pengujian saat ini mencakup ekstraksi bahan/sinonim, parser nilai Kaggle, validasi payload API, operasi favorit/hapus riwayat, dan pemeriksaan bahwa riwayat tidak dirender menggunakan `innerHTML`.
 
 ---
 

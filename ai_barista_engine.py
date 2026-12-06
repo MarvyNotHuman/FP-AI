@@ -77,9 +77,46 @@ FITUR_NAMES = [
     "tea bags"
 ]
 
+SINONIM_BAHAN = {
+    "kopi susu": ["kopi", "susu"],
+    "kopi bubuk": ["kopi", "bubuk"],
+    "kopi hitam": ["kopi", "tanpa susu"],
+    "kopi sachet": ["kopi", "sachet"],
+    "krimer": ["creamer", "susu"],
+    "susu kental": ["susu", "skm", "kental manis"],
+    "coklat": ["cokelat", "chocolate"],
+    "jeruk nipis": ["jeruk", "lemon", "lime"],
+    "buah jeruk": ["jeruk", "orange"],
+    "teh celup": ["teh", "teh celup", "tea bag"],
+    "biskuit": ["oreo", "biskuit", "regal", "roma"],
+}
+
+
+def normalisasi_bahan(bahan_input: str) -> str:
+    teks = re.sub(r"[^a-z0-9\s,+.-]", " ", bahan_input.lower())
+    teks = re.sub(r"\s+", " ", teks).strip()
+    for istilah, sinonim in SINONIM_BAHAN.items():
+        if istilah in teks:
+            teks += " " + " ".join(sinonim)
+    return teks
+
+
+def parse_kaggle_number(value):
+    if value is None:
+        return 0.0
+    text = str(value).strip().replace(",", ".")
+    if text.count(".") >= 2:
+        digits = text.replace(".", "")
+        if digits.isdigit():
+            return float(digits[0] + "." + digits[1:])
+    try:
+        return float(text)
+    except (TypeError, ValueError):
+        return 0.0
+
 
 def ekstrak_fitur_vektor(bahan_input: str) -> np.ndarray:
-    teks = bahan_input.lower()
+    teks = normalisasi_bahan(bahan_input)
     vektor = np.zeros(len(FITUR_NAMES), dtype=np.float32)
 
     # 0: milk (in cl)
@@ -236,6 +273,31 @@ def prediksi_kategori_ann(vektor: np.ndarray) -> str:
         return "Kopi Susu & Creamy"
 
 
+def prediksi_kategori_ann_detail(vektor: np.ndarray):
+    model, meta = load_model_and_metadata()
+    classes = (meta and meta.get("classes")) or [
+        "Cokelat & Mocha",
+        "Kopi Hitam & Strong",
+        "Kopi Susu & Creamy",
+        "Minuman Segar & Buah",
+        "Teh & Matcha",
+    ]
+    if meta and "scaler_mean" in meta and "scaler_scale" in meta:
+        mean = np.array(meta["scaler_mean"], dtype=np.float32)
+        scale = np.array(meta["scaler_scale"], dtype=np.float32)
+        vektor_scaled = (vektor - mean) / (scale + 1e-7)
+    else:
+        vektor_scaled = vektor
+    if model is not None:
+        try:
+            probabilities = model.predict(vektor_scaled.reshape(1, -1), verbose=0)[0]
+            idx = int(np.argmax(probabilities))
+            return classes[idx], float(probabilities[idx])
+        except Exception as e:
+            print(f"[WARNING] Gagal inferensi ANN: {e}")
+    return prediksi_kategori_ann(vektor), 0.0
+
+
 # ============================================================================
 # 4. KAGGLE DATASET SIMILARITY MATCHING (RAG / CBR)
 # ============================================================================
@@ -274,7 +336,7 @@ def load_kaggle_dataset():
                     if col == "whipped cream":
                         fitur_row[i] = 2.0 if "large" in val else 1.0
                     else:
-                        fitur_row[i] = float(val.replace(".", "").replace(",", "."))
+                        fitur_row[i] = parse_kaggle_number(val)
                 except Exception:
                     fitur_row[i] = 1.0
 
@@ -307,7 +369,35 @@ def label_kategori(drink_name: str) -> str:
         return "Kopi Susu & Creamy"
 
 
-def cari_referensi_terbaik_kaggle(vektor_user: np.ndarray, kategori_ann: str = None):
+def skor_preferensi_resep(raw_resep: dict, preferensi: str) -> float:
+    preferensi = preferensi.lower()
+    if not preferensi or "bebas" in preferensi:
+        return 0.5
+
+    skor = 0.0
+    milk = parse_kaggle_number(raw_resep.get("milk (in cl)", "0"))
+    chocolate = parse_kaggle_number(raw_resep.get("chocolate pumps (=30 ml)", "0"))
+    coffee = parse_kaggle_number(raw_resep.get("coffee dose (in number of espressos)", "0"))
+    fruit = parse_kaggle_number(raw_resep.get("natural fruit extract pumps (=10ml)", "0"))
+    tea = parse_kaggle_number(raw_resep.get("infused black tea (in cl)", "0"))
+    syrup = parse_kaggle_number(raw_resep.get("aroma pumps (=10 ml)", "0"))
+
+    if any(k in preferensi for k in ["manis", "sweet"]):
+        skor += min(1.0, (syrup + chocolate) / 5.0)
+    if any(k in preferensi for k in ["creamy", "gurih", "smooth"]):
+        skor += min(1.0, milk / 20.0)
+    if any(k in preferensi for k in ["pahit", "strong", "pekat"]):
+        skor += min(1.0, coffee / 3.0)
+    if any(k in preferensi for k in ["segar", "buah", "asam"]):
+        skor += min(1.0, (fruit + tea) / 5.0)
+    return max(0.0, min(1.0, skor))
+
+
+def cari_referensi_terbaik_kaggle(
+    vektor_user: np.ndarray,
+    kategori_ann: str = None,
+    preferensi: str = "Bebas / Sesuaikan saja",
+):
     """Cari resep kafe asli di Kaggle dataset dengan Cosine Similarity tertinggi."""
     dataset = load_kaggle_dataset()
     norm_user = np.linalg.norm(vektor_user)
@@ -330,20 +420,54 @@ def cari_referensi_terbaik_kaggle(vektor_user: np.ndarray, kategori_ann: str = N
         if norm_item == 0:
             continue
         sim = float(np.dot(vektor_user, v_item) / (norm_user * norm_item))
-        if sim > skor_terbaik:
-            skor_terbaik = sim
+        taste_score = skor_preferensi_resep(item["raw"], preferensi)
+        skor_hybrid = (0.75 * sim) + (0.25 * taste_score)
+        if skor_hybrid > skor_terbaik:
+            skor_terbaik = skor_hybrid
             terbaik = item
 
     if terbaik is None and len(dataset) > 0:
         terbaik = dataset[0]
 
-    return terbaik
+    return terbaik, skor_terbaik
 
 
 # ============================================================================
 # 5. GENERATOR RESEP ADAPTIF ALA ANAK KOS
 # ============================================================================
-def racik_resep_lokal(bahan_input: str, preferensi: str = "Bebas / Sesuaikan saja") -> dict:
+def _adaptasi_takaran_dari_referensi(ref_kaggle: dict, porsi: int = 1):
+    raw = ref_kaggle.get("raw", {})
+    total_volume = (
+        parse_kaggle_number(raw.get("milk (in cl)", "0")) * 10
+        + parse_kaggle_number(raw.get("filter coffee (in cl)", "0")) * 10
+        + parse_kaggle_number(raw.get("cold brew (in cl)", "0")) * 10
+    )
+    if total_volume <= 0:
+        total_volume = 180.0
+    scale = max(0.75, min(1.5, porsi))
+    target_volume = total_volume * scale
+
+    milk = parse_kaggle_number(raw.get("milk (in cl)", "0")) * 10
+    coffee_g = parse_kaggle_number(raw.get("coffee (in grams)", "0"))
+    if coffee_g <= 0:
+        coffee_g = parse_kaggle_number(raw.get("filter coffee (in cl)", "0")) * 2
+    chocolate = parse_kaggle_number(raw.get("chocolate pumps (=30 ml)", "0")) * 30
+    tea = parse_kaggle_number(raw.get("infused black tea (in cl)", "0")) * 10
+
+    return {
+        "volume": int(round(target_volume)),
+        "milk_ml": int(round(milk * scale)) if milk > 0 else 0,
+        "coffee_g": round(coffee_g * scale, 1) if coffee_g > 0 else 0.0,
+        "chocolate_ml": int(round(chocolate * scale)) if chocolate > 0 else 0,
+        "tea_ml": int(round(tea * scale)) if tea > 0 else 0,
+    }
+
+
+def racik_resep_lokal(
+    bahan_input: str,
+    preferensi: str = "Bebas / Sesuaikan saja",
+    porsi: int = 1,
+) -> dict:
     """
     Menghasilkan resep lengkap, estetik, dan kreatif berdasarkan input bahan anak kos
     dan referensi proporsi dari dataset Kaggle.
@@ -353,19 +477,24 @@ def racik_resep_lokal(bahan_input: str, preferensi: str = "Bebas / Sesuaikan saj
     if pesan_bahaya:
         return {"error": pesan_bahaya}
 
-    teks_lower = bahan_input.lower()
+    teks_lower = normalisasi_bahan(bahan_input)
     pref_lower = preferensi.lower()
 
     # 2. Vektorisasi & Prediksi ANN
     vektor = ekstrak_fitur_vektor(bahan_input)
-    kategori_ann = prediksi_kategori_ann(vektor)
+    kategori_ann, confidence = prediksi_kategori_ann_detail(vektor)
 
     # 3. Cari Referensi Resep Kaggle (difilter berdasarkan kategori ANN)
-    ref_kaggle = cari_referensi_terbaik_kaggle(vektor, kategori_ann)
+    ref_kaggle, skor_rekomendasi = cari_referensi_terbaik_kaggle(
+        vektor,
+        kategori_ann,
+        preferensi,
+    )
     nama_ref = ref_kaggle["nama"]
     size_ref = ref_kaggle["size"]
     harga_ref = ref_kaggle["harga"]
     referensi_str = f"{nama_ref} (ukuran {size_ref}, harga benchmark kafe asli: ${harga_ref})"
+    takaran_ref = _adaptasi_takaran_dari_referensi(ref_kaggle, porsi)
 
     # Deteksi bahan user untuk disesuaikan dalam resep
     is_dingin = any(k in teks_lower for k in ["es", "ice", "dingin", "batu"]) or "dingin" in pref_lower or "segar" in pref_lower
@@ -433,8 +562,9 @@ def racik_resep_lokal(bahan_input: str, preferensi: str = "Bebas / Sesuaikan saj
             if brand.lower() in teks_lower:
                 item_kopi = brand
                 break
-        daftar_bahan.append({"item": item_kopi, "takaran": "1 sachet (atau 2 sdt bubuk)"})
-        daftar_bahan.append({"item": "Air panas mendidih", "takaran": "40 - 50 ml (sekitar 3 sendok makan penuh)"})
+        takaran_kopi = takaran_ref["coffee_g"] if takaran_ref["coffee_g"] > 0 else 7.0 * porsi
+        daftar_bahan.append({"item": item_kopi, "takaran": f"{takaran_kopi:g} g bubuk kopi"})
+        daftar_bahan.append({"item": "Air panas mendidih", "takaran": f"{max(40, int(takaran_ref['volume'] * 0.25))} ml"})
 
     if has_choco:
         item_choco = "Bubuk Cokelat / Milo / Chocolatos"
@@ -442,11 +572,16 @@ def racik_resep_lokal(bahan_input: str, preferensi: str = "Bebas / Sesuaikan saj
             if brand.lower() in teks_lower:
                 item_choco = brand
                 break
-        daftar_bahan.append({"item": item_choco, "takaran": "1 bungkus / 2 sdm penuh"})
+        takaran_coklat = takaran_ref["chocolate_ml"] if takaran_ref["chocolate_ml"] > 0 else 30 * porsi
+        daftar_bahan.append({"item": item_choco, "takaran": f"{takaran_coklat} ml setara bubuk/sirup cokelat"})
 
     if has_tea:
         item_teh = "Matcha bubuk" if "matcha" in teks_lower else "Teh celup/bubuk"
-        takaran_teh = "1 sdt (larutkan air hangat 30 ml)" if "matcha" in teks_lower else "1 kantong teh (seduh air panas 60 ml)"
+        takaran_teh = (
+            f"{max(1, porsi)} sdt matcha (larutkan air hangat)"
+            if "matcha" in teks_lower
+            else f"{max(1, porsi)} kantong teh (seduh air panas {max(60, takaran_ref['tea_ml'])} ml)"
+        )
         daftar_bahan.append({"item": item_teh, "takaran": takaran_teh})
 
     if has_milk:
@@ -455,7 +590,8 @@ def racik_resep_lokal(bahan_input: str, preferensi: str = "Bebas / Sesuaikan saj
             if brand.lower() in teks_lower:
                 item_susu = f"Susu {brand}"
                 break
-        daftar_bahan.append({"item": item_susu, "takaran": "120 - 150 ml (sekitar 1/2 gelas)"})
+        takaran_susu = takaran_ref["milk_ml"] if takaran_ref["milk_ml"] > 0 else 120 * porsi
+        daftar_bahan.append({"item": item_susu, "takaran": f"{takaran_susu} ml"})
 
     # Pemanis
     if "skm" in teks_lower or "kental manis" in teks_lower:
@@ -476,7 +612,7 @@ def racik_resep_lokal(bahan_input: str, preferensi: str = "Bebas / Sesuaikan saj
     # Fallback jika input pengguna sangat singkat
     if len(daftar_bahan) == 0:
         daftar_bahan.append({"item": bahan_input, "takaran": "1 porsi secukupnya"})
-        daftar_bahan.append({"item": "Air matang / es batu", "takaran": "150 ml"})
+        daftar_bahan.append({"item": "Air matang / es batu", "takaran": f"{150 * porsi} ml"})
 
     # 6. Susun Langkah Pembuatan Praktis Ala Anak Kos
     langkah = []
@@ -549,6 +685,14 @@ def racik_resep_lokal(bahan_input: str, preferensi: str = "Bebas / Sesuaikan saj
         "nama_menu": nama_menu,
         "deskripsi": deskripsi,
         "kategori_ann": kategori_ann,
+        "confidence_ann": round(confidence * 100, 1),
+        "skor_kemiripan_resep": round(max(0.0, min(1.0, skor_rekomendasi)) * 100, 1),
+        "porsi": porsi,
+        "estimasi_biaya": round(max(3000, 2500 * porsi + len(daftar_bahan) * 700), -2),
+        "estimasi_nutrisi": {
+            "kalori_kcal": 80 * porsi + (60 if has_milk else 0) + (90 if has_choco else 0),
+            "gula_perkiraan_g": (12 if "manis" in pref_lower or "skm" in teks_lower else 6) * porsi,
+        },
         "bahan": daftar_bahan,
         "langkah": langkah,
         "tips": tips,
